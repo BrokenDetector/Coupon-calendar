@@ -1,7 +1,14 @@
 "use server";
 
-import { createBondObjectWithCoupons, createBondsWithData } from "@/helpers/createBondObjectWithData";
+import {
+	BondObjectWithCoupons,
+	BondsWithData,
+	createBondObjectWithCoupons,
+	createBondsWithData,
+} from "@/helpers/createBondObjectWithData";
 import { checkProtection } from "@/lib/protection";
+import { unstable_cache } from "next/cache";
+import { Agent, fetch } from "undici";
 
 type BondRequestInput = Pick<DBBond, "SECID" | "quantity" | "purchasePrice">;
 type FetchBondsOptions = {
@@ -25,6 +32,15 @@ const buildMoexUrl = (path: string, params: Record<string, string>) => {
 
 	return `${BASE_MOEX_URL}${path}?${searchParams.toString()}`;
 };
+
+const russianCA = process.env.RUSSIAN_CA_CERT?.replace(/\\n/g, "\n");
+
+const agent = new Agent({
+	connect: {
+		ca: russianCA,
+		rejectUnauthorized: true,
+	},
+});
 
 /**
  * Unified bond data fetching service
@@ -79,13 +95,14 @@ const fetchAllBonds = async (detailLevel: "basic" | "full"): Promise<MOEXBondDat
 			"marketdata.columns": detailLevel === "basic" ? "SECID" : MARKETDATA_COLUMNS,
 			"marketdata_yields.columns": detailLevel === "basic" ? "SECID" : YIELD_COLUMNS,
 		}),
+		{ dispatcher: agent },
 	);
 
 	if (!response.ok) {
 		throw new Error(`[MOEX ERROR] Failed to fetch bonds: ${response.status}`);
 	}
 
-	const data = await response.json();
+	const data = (await response.json()) as BondsWithData;
 	return createBondsWithData(data);
 };
 
@@ -111,27 +128,39 @@ const fetchPortfolioBonds = async (bonds: BondRequestInput[], options: FetchBond
 	})) as Bond[];
 };
 
-const fetchMarketData = async (secids: string[]): Promise<MOEXBondData[]> => {
-	const response = await fetch(
-		buildMoexUrl("/securities.json", {
-			marketprice_board: "1",
-			"iss.only": "securities,marketdata,marketdata_yields",
-			securities: secids.join(","),
-			"securities.columns": SECURITY_COLUMNS,
-			"marketdata.columns": MARKETDATA_COLUMNS,
-			"marketdata_yields.columns": YIELD_COLUMNS,
-		}),
-		{ next: { revalidate: 3600 } },
-	);
-	if (!response.ok) throw new Error(`[MOEX ERROR] Failed to fetch data for bonds: ${secids.join(",")}`);
-	return createBondsWithData(await response.json());
-};
+const fetchMarketData = unstable_cache(
+	async (secids: string[]): Promise<MOEXBondData[]> => {
+		const response = await fetch(
+			buildMoexUrl("/securities.json", {
+				marketprice_board: "1",
+				"iss.only": "securities,marketdata,marketdata_yields",
+				securities: secids.join(","),
+				"securities.columns": SECURITY_COLUMNS,
+				"marketdata.columns": MARKETDATA_COLUMNS,
+				"marketdata_yields.columns": YIELD_COLUMNS,
+			}),
+			{ dispatcher: agent },
+		);
+		if (!response.ok) throw new Error(`[MOEX ERROR] Failed to fetch data for bonds: ${secids.join(",")}`);
 
-const fetchCouponData = async (secid: string): Promise<MOEXBondCoupons & { SECID: string }> => {
-	const response = await fetch(
-		`https://iss.moex.com/iss/securities/${secid}/bondization.json?iss.json=extended&iss.meta=off&limit=off`,
-		{ next: { revalidate: 3600 } },
-	);
-	if (!response.ok) throw new Error(`[MOEX ERROR] Failed to fetch coupons for ${secid}`);
-	return createBondObjectWithCoupons(await response.json());
-};
+		const data = (await response.json()) as BondsWithData;
+		return createBondsWithData(data);
+	},
+	["market_data"],
+	{ revalidate: 600 },
+);
+
+const fetchCouponData = unstable_cache(
+	async (secid: string): Promise<MOEXBondCoupons & { SECID: string }> => {
+		const response = await fetch(
+			`https://iss.moex.com/iss/securities/${secid}/bondization.json?iss.json=extended&iss.meta=off&limit=off`,
+			{ dispatcher: agent },
+		);
+		if (!response.ok) throw new Error(`[MOEX ERROR] Failed to fetch coupons for ${secid}`);
+
+		const data = (await response.json()) as BondObjectWithCoupons;
+		return createBondObjectWithCoupons(data);
+	},
+	["coupon_data"],
+	{ revalidate: 3600 },
+);
